@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::ToSocketAddrs;
 
@@ -210,6 +210,15 @@ pub enum MemorySubcommand {
     },
     Stats,
     ClearTest,
+    Wiki(MemoryWikiSubcommand),
+}
+
+pub enum MemoryWikiSubcommand {
+    Init,
+    Status,
+    Doctor,
+    Search { query: String },
+    Schema { full: bool },
 }
 
 pub fn run_memory_command(cmd: MemorySubcommand) -> Result<()> {
@@ -436,8 +445,66 @@ pub fn run_memory_command(cmd: MemorySubcommand) -> Result<()> {
                 println!("Test memory storage is already empty");
             }
         }
+        MemorySubcommand::Wiki(subcmd) => run_memory_wiki_command(subcmd)?,
     }
 
+    Ok(())
+}
+
+fn run_memory_wiki_command(cmd: MemoryWikiSubcommand) -> Result<()> {
+    match cmd {
+        MemoryWikiSubcommand::Init => {
+            let root = crate::memory_wiki::ensure_layout(None)?;
+            println!("Initialized Jcode Living Memory at {}", root.display());
+        }
+        MemoryWikiSubcommand::Status => {
+            let status = crate::memory_wiki::status(None)?;
+            println!("backend: {}", status.backend.as_str());
+            println!("scope: {}", status.scope.as_str());
+            println!("root: {}", status.root.display());
+            println!("exists: {}", status.exists);
+            println!("schema: {}", status.schema_exists);
+            println!("index: {}", status.index_exists);
+            println!("overview: {}", status.overview_exists);
+            println!("log: {}", status.log_exists);
+        }
+        MemoryWikiSubcommand::Doctor => {
+            let status = crate::memory_wiki::status(None)?;
+            println!("backend: {}", status.backend.as_str());
+            println!("scope: {}", status.scope.as_str());
+            println!("root: {}", status.root.display());
+            if !status.exists {
+                println!("wiki: missing (run `jcode memory wiki init`)");
+                return Ok(());
+            }
+            for (label, ok) in [
+                ("schema.md", status.schema_exists),
+                ("index.md", status.index_exists),
+                ("overview.md", status.overview_exists),
+                ("log.md", status.log_exists),
+            ] {
+                println!("{}: {}", label, if ok { "ok" } else { "missing" });
+            }
+        }
+        MemoryWikiSubcommand::Search { query } => {
+            let hits = crate::memory_wiki::search(&query, None)?;
+            if hits.is_empty() {
+                println!("No wiki pages matched '{}'.", query);
+            } else {
+                println!("Found {} wiki page match(es):", hits.len());
+                for (path, snippet) in hits {
+                    println!("- {}: {}", path.display(), snippet);
+                }
+            }
+        }
+        MemoryWikiSubcommand::Schema { full } => {
+            if full {
+                println!("{}", crate::memory_wiki::SCHEMA_FULL);
+            } else {
+                println!("{}", crate::memory_wiki::SCHEMA_SUMMARY);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -722,6 +789,321 @@ pub async fn run_usage_command(emit_json: bool) -> Result<()> {
     report_info::run_usage_command(emit_json).await
 }
 
+#[derive(Serialize)]
+struct SkillCliEntry {
+    name: String,
+    description: String,
+    origin: String,
+    path: String,
+    allowed_tools: Option<Vec<String>>,
+}
+
+impl From<&crate::skill::Skill> for SkillCliEntry {
+    fn from(skill: &crate::skill::Skill) -> Self {
+        Self {
+            name: skill.name.clone(),
+            description: skill.description.clone(),
+            origin: skill.origin.label().to_string(),
+            path: skill.path.display().to_string(),
+            allowed_tools: skill.allowed_tools.clone(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SkillsListOutput {
+    skills: Vec<SkillCliEntry>,
+}
+
+#[derive(Serialize)]
+struct SkillShowOutput {
+    #[serde(flatten)]
+    skill: SkillCliEntry,
+    content: String,
+}
+
+#[derive(Serialize)]
+struct SkillsDoctorBuiltinStatus {
+    name: String,
+    status: String,
+    path: String,
+}
+
+#[derive(Serialize)]
+struct SkillsDoctorDuplicate {
+    name: String,
+    entries: Vec<SkillDoctorCandidate>,
+}
+
+#[derive(Serialize)]
+struct SkillDoctorCandidate {
+    name: String,
+    origin: String,
+    path: String,
+}
+
+impl From<&SkillCandidate> for SkillDoctorCandidate {
+    fn from(candidate: &SkillCandidate) -> Self {
+        Self {
+            name: candidate.name.clone(),
+            origin: candidate.origin.to_string(),
+            path: candidate.path.display().to_string(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SkillsDoctorOutput {
+    skills_loaded: usize,
+    builtins: Vec<SkillsDoctorBuiltinStatus>,
+    duplicates: Vec<SkillsDoctorDuplicate>,
+    skills: Vec<SkillCliEntry>,
+}
+
+pub fn run_skills_list_command(emit_json: bool) -> Result<()> {
+    let registry = crate::skill::SkillRegistry::load()?;
+    let mut skills = registry.list();
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    if emit_json {
+        let output = SkillsListOutput {
+            skills: skills.into_iter().map(SkillCliEntry::from).collect(),
+        };
+        println!("{}", serde_json::to_string_pretty(&output)?);
+        return Ok(());
+    }
+    for skill in skills {
+        println!(
+            "{}\t{}\t{}\t{}",
+            skill.name,
+            skill.origin.label(),
+            skill.path.display(),
+            skill.description
+        );
+    }
+    Ok(())
+}
+
+pub fn run_skills_show_command(name: &str, emit_json: bool) -> Result<()> {
+    let registry = crate::skill::SkillRegistry::load()?;
+    let skill = registry
+        .get(name)
+        .ok_or_else(|| anyhow::anyhow!("Skill '{}' not found", name))?;
+    if emit_json {
+        let output = SkillShowOutput {
+            skill: SkillCliEntry::from(skill),
+            content: skill.content.clone(),
+        };
+        println!("{}", serde_json::to_string_pretty(&output)?);
+        return Ok(());
+    }
+    println!("---");
+    println!("name: {}", skill.name);
+    println!("description: {}", skill.description);
+    println!("origin: {}", skill.origin.label());
+    println!("path: {}", skill.path.display());
+    if let Some(tools) = &skill.allowed_tools {
+        println!("allowed-tools: {}", tools.join(", "));
+    }
+    println!("---\n");
+    println!("{}", skill.content);
+    Ok(())
+}
+
+pub fn run_skills_sync_command(force: bool) -> Result<()> {
+    let written = crate::skill_pack::sync_builtin_skills(force)?;
+    if written.is_empty() {
+        println!("No built-in skills copied. Use --force to overwrite existing global skills.");
+    } else {
+        for path in written {
+            println!("wrote {}", path.display());
+        }
+    }
+    Ok(())
+}
+
+pub fn run_skills_doctor_command(emit_json: bool) -> Result<()> {
+    let registry = crate::skill::SkillRegistry::load()?;
+    let mut skills = registry.list();
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let discovered = discover_skill_candidates()?;
+    let mut by_name: BTreeMap<String, Vec<SkillCandidate>> = BTreeMap::new();
+    for candidate in discovered {
+        by_name
+            .entry(candidate.name.clone())
+            .or_default()
+            .push(candidate);
+    }
+
+    let builtins: Vec<_> = crate::skill_pack::builtin_skills()
+        .iter()
+        .map(|builtin| SkillsDoctorBuiltinStatus {
+            name: builtin.name.to_string(),
+            status: if registry.get(builtin.name).is_some() {
+                "ok".to_string()
+            } else {
+                "missing".to_string()
+            },
+            path: format!("<builtin>/{}", builtin.relative_path),
+        })
+        .collect();
+
+    let duplicates: Vec<_> = by_name
+        .iter()
+        .filter(|(_, entries)| entries.len() > 1)
+        .map(|(name, entries)| SkillsDoctorDuplicate {
+            name: name.clone(),
+            entries: entries.iter().map(SkillDoctorCandidate::from).collect(),
+        })
+        .collect();
+
+    if emit_json {
+        let output = SkillsDoctorOutput {
+            skills_loaded: skills.len(),
+            builtins,
+            duplicates,
+            skills: skills.into_iter().map(SkillCliEntry::from).collect(),
+        };
+        println!("{}", serde_json::to_string_pretty(&output)?);
+        return Ok(());
+    }
+
+    println!("skills loaded: {}", skills.len());
+
+    for builtin in &builtins {
+        println!(
+            "built-in {}: {} ({})",
+            builtin.name,
+            builtin.status,
+            builtin.path.trim_start_matches("<builtin>/")
+        );
+    }
+
+    if duplicates.is_empty() {
+        println!("duplicates: none");
+    } else {
+        println!("duplicates: {} name(s)", duplicates.len());
+        for duplicate in duplicates {
+            println!("duplicate {}:", duplicate.name);
+            for entry in duplicate.entries {
+                println!("  - {} {}", entry.origin, entry.path);
+            }
+        }
+    }
+
+    for skill in skills {
+        println!(
+            "{} [{}] {}",
+            skill.name,
+            skill.origin.label(),
+            skill.path.display()
+        );
+    }
+    Ok(())
+}
+
+pub fn run_clean_code_check_command(
+    paths: Vec<std::path::PathBuf>,
+    emit_json: bool,
+    fail_on: crate::clean_code::Severity,
+) -> Result<()> {
+    let root = std::env::current_dir()?;
+    let report =
+        crate::clean_code::check(crate::clean_code::CleanCodeCheckOptions { root, paths })?;
+    if emit_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        crate::clean_code::print_human_report(&report);
+    }
+    if report.has_at_least(fail_on) {
+        anyhow::bail!(
+            "Clean Code Guardian quality gate failed on {} or higher",
+            fail_on.as_str()
+        );
+    }
+    Ok(())
+}
+
+pub fn run_clean_code_rules_command() -> Result<()> {
+    print!("{}", crate::clean_code::BUILTIN_RULES_YAML);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct SkillCandidate {
+    name: String,
+    origin: &'static str,
+    path: std::path::PathBuf,
+}
+
+#[derive(serde::Deserialize)]
+struct SkillDoctorFrontmatter {
+    name: String,
+}
+
+fn discover_skill_candidates() -> Result<Vec<SkillCandidate>> {
+    let mut candidates = Vec::new();
+    for builtin in crate::skill_pack::builtin_skills() {
+        candidates.push(SkillCandidate {
+            name: builtin.name.to_string(),
+            origin: "built-in",
+            path: std::path::PathBuf::from(format!("<builtin>/{}", builtin.relative_path)),
+        });
+    }
+
+    let cwd = std::env::current_dir()?;
+    collect_skill_candidates_from_dir(
+        &cwd.join(".claude/skills"),
+        "claude-compat",
+        &mut candidates,
+    )?;
+    if let Ok(jcode_dir) = crate::storage::jcode_dir() {
+        collect_skill_candidates_from_dir(&jcode_dir.join("skills"), "global", &mut candidates)?;
+    }
+    collect_skill_candidates_from_dir(
+        &cwd.join(".jcode/skills"),
+        "project-local",
+        &mut candidates,
+    )?;
+
+    Ok(candidates)
+}
+
+fn collect_skill_candidates_from_dir(
+    dir: &std::path::Path,
+    origin: &'static str,
+    candidates: &mut Vec<SkillCandidate>,
+) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let skill_file = entry.path().join("SKILL.md");
+        if !skill_file.exists() {
+            continue;
+        }
+        let content = std::fs::read_to_string(&skill_file)?;
+        let yaml = content
+            .trim_start()
+            .strip_prefix("---")
+            .and_then(|rest| rest.find("---").map(|end| &rest[..end]));
+        let Some(yaml) = yaml else {
+            eprintln!("invalid frontmatter: {}", skill_file.display());
+            continue;
+        };
+        match serde_yaml::from_str::<SkillDoctorFrontmatter>(yaml) {
+            Ok(frontmatter) => candidates.push(SkillCandidate {
+                name: frontmatter.name,
+                origin,
+                path: skill_file,
+            }),
+            Err(err) => eprintln!("invalid frontmatter: {} ({})", skill_file.display(), err),
+        }
+    }
+    Ok(())
+}
+
 pub async fn run_single_message_command(
     choice: &super::provider_init::ProviderChoice,
     model: Option<&str>,
@@ -738,9 +1120,10 @@ pub async fn run_single_message_command(
     let registry = crate::tool::Registry::new(provider.clone()).await;
     let mut agent = crate::agent::Agent::new(provider.clone(), registry);
     restore_agent_session_if_requested(&mut agent, resume_session)?;
+    let message = with_auto_skill_preface(message, &[], crate::skill_router::SkillMode::Auto);
 
     if emit_json {
-        let text = run_single_message_command_capture_with_auto_poke(&mut agent, message).await?;
+        let text = run_single_message_command_capture_with_auto_poke(&mut agent, &message).await?;
         let report = RunCommandReport {
             session_id: agent.session_id().to_string(),
             provider: provider.name().to_string(),
@@ -750,12 +1133,23 @@ pub async fn run_single_message_command(
         };
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else if emit_ndjson {
-        run_single_message_command_ndjson(&mut agent, provider.clone(), message).await?;
+        run_single_message_command_ndjson(&mut agent, provider.clone(), &message).await?;
     } else {
-        run_single_message_command_plain_with_auto_poke(&mut agent, message).await?;
+        run_single_message_command_plain_with_auto_poke(&mut agent, &message).await?;
     }
 
     Ok(())
+}
+
+pub fn with_auto_skill_preface(
+    message: &str,
+    explicit_skills: &[String],
+    mode: crate::skill_router::SkillMode,
+) -> String {
+    match crate::skill_router::build_skill_preface(message, explicit_skills, mode) {
+        Some(preface) => format!("{preface}\n---\n\nTask:\n{message}"),
+        None => message.to_string(),
+    }
 }
 
 fn run_command_auto_poke_enabled() -> bool {

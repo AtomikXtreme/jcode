@@ -232,6 +232,14 @@ pub(crate) enum Command {
     #[command(subcommand)]
     Memory(MemoryCommand),
 
+    /// Skill management commands
+    #[command(subcommand)]
+    Skills(SkillCommand),
+
+    /// Clean Code Guardian quality gate
+    #[command(name = "clean-code", subcommand)]
+    CleanCode(CleanCodeCommand),
+
     /// Session management commands
     #[command(subcommand)]
     Session(SessionCommand),
@@ -382,6 +390,62 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: RestartCommand,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum SkillCommand {
+    /// List loaded skills and their origins
+    List {
+        /// Emit JSON instead of tab-separated text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a loaded skill by name
+    Show {
+        name: String,
+        /// Emit JSON instead of markdown/text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Copy built-in skills to ~/.jcode/skills
+    Sync {
+        /// Overwrite existing files in ~/.jcode/skills
+        #[arg(long)]
+        force: bool,
+    },
+    /// Validate skill loading and frontmatter health
+    Doctor {
+        /// Emit JSON instead of a human-readable report
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum CleanCodeCommand {
+    /// Run the offline Clean Code Guardian quality gate
+    Check {
+        /// Files or directories to scan, defaults to the current working directory
+        paths: Vec<std::path::PathBuf>,
+
+        /// Emit JSON instead of a human-readable report
+        #[arg(long)]
+        json: bool,
+
+        /// Exit non-zero when findings at this severity or higher are present
+        #[arg(long, value_enum, default_value = "error")]
+        fail_on: CleanCodeFailOnArg,
+    },
+
+    /// Print the built-in clean-code rule pack YAML
+    Rules,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum CleanCodeFailOnArg {
+    Info,
+    Warning,
+    Error,
 }
 
 #[derive(Subcommand, Debug)]
@@ -609,6 +673,28 @@ pub(crate) enum MemoryCommand {
 
     /// Clear test memory storage (used by debug sessions)
     ClearTest,
+
+    /// Manage the LLM Wiki memory backend
+    #[command(subcommand)]
+    Wiki(MemoryWikiCommand),
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum MemoryWikiCommand {
+    /// Initialize the Living Memory wiki layout
+    Init,
+    /// Show Living Memory backend and layout status
+    Status,
+    /// Validate Living Memory files and paths
+    Doctor,
+    /// Search Markdown wiki pages locally
+    Search { query: String },
+    /// Print schema summary or full schema
+    Schema {
+        /// Print full schema instead of compact summary
+        #[arg(long)]
+        full: bool,
+    },
 }
 
 #[cfg(test)]
