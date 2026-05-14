@@ -357,6 +357,7 @@ async fn handle_lightweight_control_request(
             session_id: req_session_id,
             working_dir,
             initial_message,
+            spawn_mode,
             request_nonce,
         } => {
             handle_comm_spawn(
@@ -364,6 +365,7 @@ async fn handle_lightweight_control_request(
                 req_session_id,
                 working_dir,
                 initial_message,
+                spawn_mode,
                 request_nonce,
                 &client_event_tx,
                 sessions,
@@ -586,6 +588,7 @@ async fn handle_lightweight_control_request(
             working_dir,
             prefer_spawn,
             spawn_if_needed,
+            spawn_mode,
             message,
         } => {
             handle_comm_assign_next(
@@ -595,6 +598,7 @@ async fn handle_lightweight_control_request(
                 working_dir,
                 prefer_spawn,
                 spawn_if_needed,
+                spawn_mode,
                 message,
                 &client_event_tx,
                 sessions,
@@ -1198,6 +1202,17 @@ pub(super) async fn handle_client(
                             });
                         }
                     }
+                    Ok(BusEvent::AskUserQuestionOpened(question)) => {
+                        crate::logging::warn(&format!(
+                            "[ask_user] server saw bus event request_id={} question_session={} client_session={}",
+                            question.request_id, question.session_id, client_session_id
+                        ));
+                        if question.session_id == client_session_id {
+                            let _ = client_event_tx.send(
+                                ServerEvent::AskUserQuestionOpened { question },
+                            );
+                        }
+                    }
                     Ok(BusEvent::CompactionFinished) => {
                         let agent = Arc::clone(&agent);
                         let tx = client_event_tx.clone();
@@ -1481,6 +1496,15 @@ pub(super) async fn handle_client(
                         });
                     }
                 }
+            }
+
+            Request::SubmitAskUserAnswer { id, answer } => {
+                // Submit the user's answer to the pending registry. The tool
+                // task awaiting on the oneshot will wake and continue. Ack
+                // immediately; if no matching pending request exists we still
+                // ack (the tool may have timed out or been cancelled).
+                let _ = id;
+                crate::ask_user::submit_answer(answer);
             }
 
             Request::Ping { id } => {
@@ -2191,6 +2215,7 @@ pub(super) async fn handle_client(
                 session_id: req_session_id,
                 working_dir,
                 initial_message,
+                spawn_mode,
                 request_nonce,
             } => {
                 handle_comm_spawn(
@@ -2198,6 +2223,7 @@ pub(super) async fn handle_client(
                     req_session_id,
                     working_dir,
                     initial_message,
+                    spawn_mode,
                     request_nonce,
                     &client_event_tx,
                     &sessions,
@@ -2430,6 +2456,7 @@ pub(super) async fn handle_client(
                 working_dir,
                 prefer_spawn,
                 spawn_if_needed,
+                spawn_mode,
                 message,
             } => {
                 handle_comm_assign_next(
@@ -2439,6 +2466,7 @@ pub(super) async fn handle_client(
                     working_dir,
                     prefer_spawn,
                     spawn_if_needed,
+                    spawn_mode,
                     message,
                     &client_event_tx,
                     &sessions,

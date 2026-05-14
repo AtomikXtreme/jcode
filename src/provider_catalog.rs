@@ -131,6 +131,47 @@ pub fn active_openai_compatible_display_name() -> Option<String> {
     None
 }
 
+/// Return the active openai-compatible profile id (e.g. `opencode-go`,
+/// `ollama-cloud`, `deepseek`, ...) when the openrouter-style multi-profile
+/// provider is in use. The profile id is the canonical key under which
+/// users keep `[providers.<id>]` blocks in `config.toml` and also the key
+/// expected by the `[provider.model_allowlist]` map for non-OAuth profiles.
+pub fn active_openai_compatible_profile_id() -> Option<String> {
+    if let Ok(profile_name) = std::env::var("JCODE_NAMED_PROVIDER_PROFILE") {
+        let trimmed = profile_name.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_ascii_lowercase());
+        }
+    }
+
+    if let Ok(namespace) = std::env::var("JCODE_OPENROUTER_CACHE_NAMESPACE") {
+        let trimmed = namespace.trim();
+        if !trimmed.is_empty()
+            && openai_compatible_profiles()
+                .iter()
+                .any(|profile| profile.id == trimmed)
+        {
+            return Some(trimmed.to_ascii_lowercase());
+        }
+    }
+
+    let api_base = std::env::var("JCODE_OPENROUTER_API_BASE")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(|| env_override("JCODE_OPENAI_COMPAT_API_BASE"));
+
+    let api_base = api_base.and_then(|value| normalize_api_base(&value))?;
+
+    for profile in openai_compatible_profiles().iter().copied() {
+        if normalize_api_base(profile.api_base).as_deref() == Some(api_base.as_str()) {
+            return Some(profile.id.to_string());
+        }
+    }
+
+    None
+}
+
 pub fn runtime_provider_display_name(provider_name: &str) -> String {
     if provider_name.eq_ignore_ascii_case("openrouter") {
         if let Ok(runtime_provider) = std::env::var("JCODE_RUNTIME_PROVIDER")
@@ -143,6 +184,202 @@ pub fn runtime_provider_display_name(provider_name: &str) -> String {
     } else {
         provider_name.to_string()
     }
+}
+
+/// Look up the per-provider model allowlist from `[provider.model_allowlist]`.
+///
+/// Returns `Some(patterns)` only when the provider has at least one configured
+/// pattern. An empty list (or missing entry) means "no restriction".
+///
+/// The lookup is keyed by the raw built-in provider key returned from
+/// `Provider::name()` (e.g. `anthropic`, `openai`, `gemini`, `antigravity`)
+/// but is also accepted under common aliases such as `claude`.
+pub fn provider_model_allowlist_patterns(provider_name: &str) -> Option<Vec<String>> {
+    let cfg = crate::config::config();
+    if cfg.provider.model_allowlist.is_empty() {
+        return None;
+    }
+
+    let keys = provider_config_candidate_keys(provider_name);
+
+    for key in &keys {
+        if let Some(patterns) = cfg.provider.model_allowlist.get(key) {
+            let cleaned: Vec<String> = patterns
+                .iter()
+                .map(|pattern| pattern.trim().to_string())
+                .filter(|pattern| !pattern.is_empty())
+                .collect();
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+    }
+    None
+}
+
+fn canonical_provider_config_key(provider_name: &str) -> String {
+    let trimmed = provider_name.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "claude" => "anthropic".to_string(),
+        "github copilot" => "copilot".to_string(),
+        "aws bedrock" | "aws-bedrock" | "aws_bedrock" => "bedrock".to_string(),
+        "google gemini" => "gemini".to_string(),
+        _ => trimmed,
+    }
+}
+
+fn push_unique(values: &mut Vec<String>, value: impl Into<String>) {
+    let value = value.into();
+    if !value.is_empty() && !values.iter().any(|existing| existing == &value) {
+        values.push(value);
+    }
+}
+
+fn provider_config_candidate_keys(provider_name: &str) -> Vec<String> {
+    let canonical = canonical_provider_config_key(provider_name);
+    let mut keys = Vec::new();
+    push_unique(&mut keys, canonical.clone());
+    if canonical == "anthropic" {
+        push_unique(&mut keys, "claude");
+    } else if canonical == "claude" {
+        push_unique(&mut keys, "anthropic");
+    }
+    // The openrouter provider impl backs every openai-compatible profile
+    // (opencode-go, ollama-cloud, deepseek, etc.). Also accept the active
+    // profile id as a lookup key so the user can write
+    // `[provider.model_allowlist] opencode-go = [...]`.
+    if canonical == "openrouter" {
+        if let Some(profile_id) = active_openai_compatible_profile_id() {
+            push_unique(&mut keys, profile_id);
+        }
+    }
+    if let Some(profile_id) = openai_compatible_profile_id_for_display_name(provider_name) {
+        push_unique(&mut keys, profile_id);
+    }
+    keys
+}
+
+/// Return whether a provider/profile should be visible and auto-selectable under
+/// `[provider].enabled_providers`. An empty list means every configured provider
+/// is enabled. Values may be built-in provider keys (`anthropic`, `openai`,
+/// `copilot`, ...), OpenAI-compatible profile ids (`opencode-go`, `deepseek`),
+/// display names, or named provider profile names.
+pub fn provider_is_enabled(provider_name: &str) -> bool {
+    let cfg = crate::config::config();
+    if cfg.provider.enabled_providers.is_empty() {
+        return true;
+    }
+
+    let candidate_keys = provider_config_candidate_keys(provider_name);
+    cfg.provider
+        .enabled_providers
+        .iter()
+        .map(|value| canonical_provider_config_key(value))
+        .any(|enabled| {
+            candidate_keys.iter().any(|candidate| candidate == &enabled)
+                || openai_compatible_profile_id_for_display_name(&enabled)
+                    .map(|profile_id| {
+                        candidate_keys
+                            .iter()
+                            .any(|candidate| candidate == profile_id)
+                    })
+                    .unwrap_or(false)
+        })
+}
+
+/// Filter a list of model names against the configured allowlist for `provider_name`.
+///
+/// Matching is case-insensitive and accepts either an exact match or a
+/// substring match against any configured pattern. When no allowlist is
+/// configured for the provider, the input is returned unchanged.
+pub fn filter_models_by_allowlist(provider_name: &str, models: Vec<String>) -> Vec<String> {
+    if !provider_is_enabled(provider_name) {
+        return Vec::new();
+    }
+
+    let Some(patterns) = provider_model_allowlist_patterns(provider_name) else {
+        return models;
+    };
+    let lower_patterns: Vec<String> = patterns.iter().map(|p| p.to_ascii_lowercase()).collect();
+    models
+        .into_iter()
+        .filter(|model| model_matches_any(&model.to_ascii_lowercase(), &lower_patterns))
+        .collect()
+}
+
+/// Filter `ModelRoute`s against the configured allowlist for `provider_name`.
+///
+/// When the supplied list contains routes from multiple back-end providers
+/// (as is the case for the aggregated `MultiProvider::model_routes()`), each
+/// route is evaluated against the allowlist that matches its own
+/// `route.provider` / `route.api_method` rather than the surrounding
+/// `provider_name`. This keeps cross-provider model pickers honest: a
+/// configured allowlist for `anthropic`, `openai`, `opencode-go`, ... only
+/// hides models for the providers the user has explicitly restricted, and
+/// leaves the others unrestricted.
+pub fn filter_model_routes_by_allowlist(
+    provider_name: &str,
+    routes: Vec<crate::provider::ModelRoute>,
+) -> Vec<crate::provider::ModelRoute> {
+    let cfg = crate::config::config();
+    if cfg.provider.model_allowlist.is_empty() && cfg.provider.enabled_providers.is_empty() {
+        return routes;
+    }
+
+    routes
+        .into_iter()
+        .filter(|route| {
+            // Resolve which allowlist key applies to this specific route.
+            let route_key = allowlist_key_for_route(route)
+                .unwrap_or_else(|| canonical_provider_config_key(provider_name));
+            if !provider_is_enabled(&route_key) {
+                return false;
+            }
+            match provider_model_allowlist_patterns(&route_key) {
+                Some(patterns) => {
+                    let lower_patterns: Vec<String> =
+                        patterns.iter().map(|p| p.to_ascii_lowercase()).collect();
+                    model_matches_any(&route.model.to_ascii_lowercase(), &lower_patterns)
+                }
+                None => true,
+            }
+        })
+        .collect()
+}
+
+/// Map a route's `(provider, api_method)` to the canonical allowlist key
+/// used in `[provider.model_allowlist]`. Returns `None` when the route does
+/// not map to a well-known key, in which case the caller falls back to the
+/// surrounding provider context.
+fn allowlist_key_for_route(route: &crate::provider::ModelRoute) -> Option<String> {
+    let api_method = route.api_method.to_ascii_lowercase();
+    let provider_display = route.provider.to_ascii_lowercase();
+
+    // openai-compatible profile routes embed their profile id in api_method.
+    if let Some(profile_id) = api_method.strip_prefix("openai-compatible:") {
+        return Some(profile_id.to_string());
+    }
+
+    if api_method == "openrouter" {
+        return Some("openrouter".to_string());
+    }
+
+    match (provider_display.as_str(), api_method.as_str()) {
+        ("anthropic", _) => Some("anthropic".to_string()),
+        ("openai", _) => Some("openai".to_string()),
+        ("gemini", _) => Some("gemini".to_string()),
+        ("antigravity", _) => Some("antigravity".to_string()),
+        ("copilot", _) => Some("copilot".to_string()),
+        ("cursor", _) => Some("cursor".to_string()),
+        ("aws bedrock", _) => Some("bedrock".to_string()),
+        _ => None,
+    }
+}
+
+fn model_matches_any(model_lower: &str, lower_patterns: &[String]) -> bool {
+    lower_patterns
+        .iter()
+        .any(|pattern| model_lower == pattern || model_lower.contains(pattern))
 }
 
 pub fn openai_compatible_profile_by_id(id: &str) -> Option<OpenAiCompatibleProfile> {
