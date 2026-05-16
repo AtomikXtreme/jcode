@@ -86,6 +86,35 @@ pub fn selfdev_status_output() -> Result<ToolOutput> {
         }
     }
 
+    let customizations = build::list_active_customization_records()?;
+    if !customizations.is_empty() {
+        status.push_str("\n## Active Customizations\n\n");
+        for record in &customizations {
+            status.push_str(&format!(
+                "- `{}` — {}\n  Expected: {}\n",
+                record.id, record.goal, record.expected_behavior
+            ));
+            if !record.provenance.touched_paths.is_empty() {
+                status.push_str(&format!(
+                    "  Paths: {}\n",
+                    record.provenance.touched_paths.join(", ")
+                ));
+            }
+            if !record.validation.commands.is_empty() {
+                status.push_str(&format!(
+                    "  Validation: `{}`\n",
+                    record.validation.commands.join("`, `")
+                ));
+            }
+            if let Some(validation_status) = record.validation.last_status.as_ref() {
+                status.push_str(&format!(
+                    "  Last validation: {}\n",
+                    validation_status_label(validation_status)
+                ));
+            }
+        }
+    }
+
     status.push_str("\n## Debug Socket\n\n");
     status.push_str(&format!(
         "**Path:** {}\n",
@@ -207,6 +236,17 @@ pub fn selfdev_status_output() -> Result<ToolOutput> {
     }
 
     Ok(ToolOutput::new(status))
+}
+
+fn validation_status_label(status: &build::SelfDevCustomizationOutcomeStatus) -> &'static str {
+    match status {
+        build::SelfDevCustomizationOutcomeStatus::AppliedCleanly => "applied_cleanly",
+        build::SelfDevCustomizationOutcomeStatus::RepairedAutomatically => "repaired_automatically",
+        build::SelfDevCustomizationOutcomeStatus::NeedsReview => "needs_review",
+        build::SelfDevCustomizationOutcomeStatus::Disabled => "disabled",
+        build::SelfDevCustomizationOutcomeStatus::ValidationPassed => "validation_passed",
+        build::SelfDevCustomizationOutcomeStatus::ValidationFailed => "validation_failed",
+    }
 }
 
 impl SelfDevTool {

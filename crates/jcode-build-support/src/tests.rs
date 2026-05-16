@@ -72,6 +72,133 @@ fn source_state_fixture(short_hash: &str, fingerprint: &str) -> SourceState {
 }
 
 #[test]
+fn customization_storage_round_trip_and_active_filter() {
+    with_temp_jcode_home(|| {
+        let mut record = SelfDevCustomizationRecord::new(
+            "custom/one",
+            "Keep a local self-dev customization",
+            "Agents can inspect the customization later",
+        );
+        record
+            .validation
+            .commands
+            .push("cargo check -p jcode".to_string());
+
+        let stored =
+            create_customization_record(record, Some("diff --git a/src/main.rs b/src/main.rs\n"))
+                .expect("create customization");
+
+        assert_eq!(stored.id, "custom-one");
+        assert!(
+            stored
+                .provenance
+                .patch_path
+                .as_ref()
+                .is_some_and(|p| p.exists())
+        );
+
+        let loaded = load_customization_record("custom-one")
+            .expect("load customization")
+            .expect("record exists");
+        assert_eq!(loaded.goal, "Keep a local self-dev customization");
+
+        let active = list_active_customization_records().expect("list active");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, "custom-one");
+
+        disable_customization_record("custom-one", Some("no longer needed".to_string()))
+            .expect("disable customization");
+        assert!(
+            list_active_customization_records()
+                .expect("list active after disable")
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn customization_append_outcome_persists_history() {
+    with_temp_jcode_home(|| {
+        let record = SelfDevCustomizationRecord::new(
+            "custom-two",
+            "Track update review",
+            "Update flow records review outcomes",
+        );
+        create_customization_record(record, None).expect("create customization");
+
+        append_customization_outcome(
+            "custom-two",
+            SelfDevCustomizationOutcome {
+                status: SelfDevCustomizationOutcomeStatus::NeedsReview,
+                timestamp: chrono::Utc::now(),
+                detail: Some("review this after pull".to_string()),
+                validation_commands: vec!["cargo test -p jcode".to_string()],
+            },
+        )
+        .expect("append outcome");
+
+        let loaded = load_customization_record("custom-two")
+            .expect("load customization")
+            .expect("record exists");
+        assert_eq!(loaded.outcomes.len(), 1);
+        assert_eq!(
+            loaded.outcomes[0].status,
+            SelfDevCustomizationOutcomeStatus::NeedsReview
+        );
+    });
+}
+
+#[test]
+fn customization_patch_with_untracked_keeps_tracked_diff() {
+    let repo = create_git_repo_fixture();
+    std::fs::write(
+        repo.path().join("Cargo.toml"),
+        "[package]\nname = \"jcode\"\nversion = \"0.0.1\"\n",
+    )
+    .expect("modify tracked file");
+
+    let patch = current_git_patch_with_untracked(repo.path()).expect("patch");
+
+    assert!(patch.contains("diff --git a/Cargo.toml b/Cargo.toml"));
+    assert!(patch.contains("-version = \"0.0.0\""));
+    assert!(patch.contains("+version = \"0.0.1\""));
+}
+
+#[test]
+fn customization_patch_with_untracked_includes_new_file() {
+    let repo = create_git_repo_fixture();
+    std::fs::write(repo.path().join("new_tool.rs"), "pub fn new_tool() {}\n")
+        .expect("write untracked file");
+
+    let patch = current_git_patch_with_untracked(repo.path()).expect("patch");
+
+    assert!(patch.contains("new_tool.rs"));
+    assert!(patch.contains("+pub fn new_tool() {}"));
+}
+
+#[test]
+fn customization_record_patch_file_includes_untracked_file() {
+    with_temp_jcode_home(|| {
+        let repo = create_git_repo_fixture();
+        std::fs::write(repo.path().join("new_tool.rs"), "pub fn new_tool() {}\n")
+            .expect("write untracked file");
+        let patch = current_git_patch_with_untracked(repo.path()).expect("patch");
+        let record = SelfDevCustomizationRecord::new(
+            "custom-untracked",
+            "Capture new file",
+            "Patch provenance includes untracked files",
+        );
+
+        let stored = create_customization_record(record, Some(&patch)).expect("create record");
+        let patch_path = stored.provenance.patch_path.expect("patch path");
+        let patch_text = std::fs::read_to_string(patch_path).expect("read patch");
+
+        assert!(patch_text.contains("new_tool.rs"));
+        assert!(patch_text.contains("+pub fn new_tool() {}"));
+    });
+}
+
+#[test]
 fn test_build_manifest_default() {
     let manifest = BuildManifest::default();
     assert!(manifest.stable.is_none());

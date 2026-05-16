@@ -1,8 +1,16 @@
+mod customizations;
 mod paths;
 mod platform_support;
 mod source_state;
 mod storage_helpers;
 
+pub use customizations::{
+    append_customization_outcome, create_customization_record, customization_patch_path,
+    customization_patches_dir, customization_record_path, customization_records_dir,
+    disable_customization_record, list_active_customization_records, list_customization_records,
+    load_customization_record, sanitize_record_id, save_customization_record,
+    summarize_customization_update_state,
+};
 pub use paths::{
     SELFDEV_CARGO_PROFILE, binary_name, binary_stem, client_update_candidate,
     current_binary_build_time_string, current_binary_built_at, find_dev_binary,
@@ -13,8 +21,9 @@ pub use paths::{
 };
 pub use source_state::{
     current_build_info, current_git_diff, current_git_hash, current_git_hash_full,
-    current_source_state, ensure_source_state_matches, get_commit_message, is_working_tree_dirty,
-    repo_build_version, repo_scope_key, worktree_scope_key,
+    current_git_patch_with_untracked, current_source_state, ensure_source_state_matches,
+    get_commit_message, is_working_tree_dirty, repo_build_version, repo_scope_key,
+    worktree_scope_key,
 };
 pub use storage_helpers::{
     build_log_path, build_progress_path, builds_dir, canary_binary_path, clear_build_progress,
@@ -37,7 +46,9 @@ use std::time::{Duration, Instant};
 pub use jcode_selfdev_types::{
     BinaryChoice, BinaryVersionReport, BuildInfo, CanaryStatus, CrashInfo, DevBinarySourceMetadata,
     MigrationContext, PendingActivation, PublishedBuild, SelfDevBuildCommand, SelfDevBuildTarget,
-    SourceState,
+    SelfDevCustomizationBuildMetadata, SelfDevCustomizationOutcome,
+    SelfDevCustomizationOutcomeStatus, SelfDevCustomizationProvenance, SelfDevCustomizationRecord,
+    SelfDevCustomizationStatus, SelfDevCustomizationValidation, SourceState,
 };
 
 /// Manifest tracking build versions and their status
